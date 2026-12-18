@@ -141,6 +141,7 @@
         ${modalOpen ? html`<${CP.SettingsModal} settings=${settings} onClose=${closeSettings} />` : null}
         ${drawerId ? html`<${CP.TicketDrawer} />` : null}
         <${CP.ToastStack} />
+        <${CP.ChatWidget} />
       </${CP.AppCtx.Provider}>`;
   }
 
