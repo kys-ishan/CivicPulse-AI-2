@@ -272,7 +272,58 @@
   /* ------------------------------------------------------------------ */
   /* Gemini API (dual-mode, graceful fallback)                          */
   /* ------------------------------------------------------------------ */
-  CP.GEMINI_MODELS = ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+  /* `gemini-flash-latest` is Google's rolling alias for the current Flash
+     model, so it survives model retirements. The settings screen replaces
+     this list with the models the visitor's own key can actually use. */
+  CP.DEFAULT_GEMINI_MODEL = 'gemini-flash-latest';
+  CP.GEMINI_MODELS = ['gemini-flash-latest', 'gemini-pro-latest'];
+  /* Models Google has shut down; saved settings pointing at them are migrated. */
+  CP.RETIRED_GEMINI_MODELS = ['gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-2.0-flash-001', 'gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-1.5-flash-8b', 'gemini-pro'];
+  const API = 'https://generativelanguage.googleapis.com/v1beta/';
+
+  /* Ask Google which text models this key can call. */
+  CP.listGeminiModels = async function (key) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const res = await fetch(API + 'models?pageSize=1000&key=' + encodeURIComponent(key.trim()), { signal: ctrl.signal });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      return (data.models || [])
+        .filter(m => (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0)
+        .map(m => String(m.name || '').replace(/^models\//, ''))
+        .filter(n => /^gemini-/.test(n) && !/(embedding|tts|image|audio|live|native|vision|robotics|computer-use|aqa)/i.test(n));
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  /* Rank models: Flash first (fast, cheap — right for triage), newest version,
+     stable before preview/experimental. */
+  function modelScore(name) {
+    const v = /^gemini-(\d+(?:\.\d+)?)/.exec(name);
+    const version = v ? parseFloat(v[1]) : (/latest/.test(name) ? 50 : 0);
+    let s = version * 100;
+    if (/-flash(-|$)/.test(name) && !/lite/.test(name)) s += 40;
+    else if (/flash-lite/.test(name)) s += 20;
+    else if (/-pro(-|$)/.test(name)) s += 10;
+    if (/preview|exp/.test(name)) s -= 30;
+    if (/-\d{3}$|-\d{2}-\d{4}$/.test(name)) s -= 2; /* pinned builds after the plain alias */
+    return s;
+  }
+  CP.sortGeminiModels = function (names) {
+    return Array.from(new Set(names)).sort((a, b) => modelScore(b) - modelScore(a) || a.localeCompare(b));
+  };
+  CP.pickBestGeminiModel = function (names) {
+    const flashLatest = names.indexOf('gemini-flash-latest') >= 0 ? 'gemini-flash-latest' : null;
+    return flashLatest || CP.sortGeminiModels(names)[0] || null;
+  };
+
+  /* Errors that mean "this model id is gone or wrong", not "the key is bad". */
+  function isModelGone(err) {
+    const m = String((err && err.message) || '');
+    return (err && err.status === 404) || /no longer available|not found|is not supported|unsupported model|deprecated|retired|update your code to use/i.test(m);
+  }
 
   function geminiPrompt(input) {
     const catList = CATEGORIES.map(c => c.key).join(', ');
@@ -311,26 +362,52 @@
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs || 16000);
     try {
-      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key);
+      const url = API + 'models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key);
       const res = await fetch(url, {
         method: 'POST', signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.2, topP: 0.9, maxOutputTokens: 700, responseMimeType: 'application/json' }
+          /* Newer Gemini models "think" before answering and that budget
+             counts toward the output limit, so leave generous headroom. */
+          generationConfig: { temperature: 0.2, topP: 0.9, maxOutputTokens: 4096, responseMimeType: 'application/json' }
         })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = (data && data.error && data.error.message) || ('HTTP ' + res.status);
-        throw new Error(msg);
+        const err = new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+        err.status = res.status;
+        throw err;
       }
-      const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
-      const text = (parts || []).map(p => p.text || '').join('');
-      if (!text) throw new Error('Gemini returned an empty response');
+      const cand = data && data.candidates && data.candidates[0];
+      const parts = cand && cand.content && cand.content.parts;
+      const text = (parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      if (!text) throw new Error(cand && cand.finishReason && cand.finishReason !== 'STOP'
+        ? 'Gemini stopped early (' + cand.finishReason + ')'
+        : 'Gemini returned an empty response');
       return text;
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw new Error('Gemini did not respond in time');
+      throw err;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /* Call Gemini; if the chosen model has been retired, discover a working one
+     with the same key, retry once and remember it for next time. */
+  async function callGeminiResilient(key, model, prompt, timeoutMs) {
+    try {
+      return { text: await callGemini(key, model, prompt, timeoutMs), model };
+    } catch (err) {
+      if (!isModelGone(err)) throw err;
+      let available = [];
+      try { available = await CP.listGeminiModels(key); } catch (e) { throw err; }
+      const next = CP.pickBestGeminiModel(available.filter(n => n !== model));
+      if (!next) throw err;
+      const text = await callGemini(key, next, prompt, timeoutMs);
+      if (CP.store && CP.store.getSettings().apiKey === key) CP.store.saveSettings({ model: next });
+      return { text, model: next, switchedFrom: model };
     }
   }
 
@@ -359,7 +436,7 @@
     const s = settings || {};
     const configured = s.engine === 'gemini' && !!(s.apiKey && s.apiKey.trim());
     const failed = !!(s.runtime && s.runtime.lastError);
-    if (configured && !failed) return { mode: 'gemini', live: true, label: 'Live Gemini AI', detail: s.model || 'gemini-2.0-flash' };
+    if (configured && !failed) return { mode: 'gemini', live: true, label: 'Live Gemini AI', detail: s.model || CP.DEFAULT_GEMINI_MODEL };
     return { mode: 'demo', live: false, label: 'Smart Demo AI', detail: failed ? 'Fallback active' : 'In-browser engine' };
   };
 
@@ -370,9 +447,9 @@
     const demo = CP.demoTriage(input);
     if (st.mode === 'gemini') {
       try {
-        const text = await callGemini(s.apiKey.trim(), s.model || 'gemini-2.0-flash', geminiPrompt(input), 16000);
-        const raw = parseJsonLoose(text);
-        const result = normalizeGemini(raw, input, s.model || 'gemini-2.0-flash');
+        const out = await callGeminiResilient(s.apiKey.trim(), s.model || CP.DEFAULT_GEMINI_MODEL, geminiPrompt(input), 30000);
+        const raw = parseJsonLoose(out.text);
+        const result = normalizeGemini(raw, input, out.model);
         return { result, engine: 'gemini', fallback: false, fallbackReason: null };
       } catch (err) {
         const reason = String((err && err.message) || err || 'Request failed').slice(0, 160);
@@ -389,10 +466,9 @@
   CP.testGemini = async function (key, model) {
     if (!key || !key.trim()) return { ok: false, message: 'Enter a Gemini API key first.' };
     try {
-      const text = await callGemini(key.trim(), model || 'gemini-2.0-flash', 'Reply with only this JSON: {"ok": true, "service": "civicpulse"}', 14000);
-      const raw = parseJsonLoose(text);
-      if (raw && raw.ok) return { ok: true, message: 'Connected · ' + (model || 'gemini-2.0-flash') + ' responded.' };
-      return { ok: true, message: 'Connected · model responded.' };
+      const out = await callGeminiResilient(key.trim(), model || CP.DEFAULT_GEMINI_MODEL, 'Reply with only this JSON: {"ok": true, "service": "civicpulse"}', 25000);
+      const note = out.switchedFrom ? ' (' + out.switchedFrom + ' is retired, so it was switched automatically)' : '';
+      return { ok: true, model: out.model, message: 'Connected · ' + out.model + ' responded' + note + '.' };
     } catch (err) {
       return { ok: false, message: String((err && err.message) || err || 'Connection failed').slice(0, 200) };
     }

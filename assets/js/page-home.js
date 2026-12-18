@@ -461,25 +461,120 @@
       </section>`;
   }
 
+  /* ---------------- Hero headline: words rise in one by one ---------------- */
+  function Words({ text, start }) {
+    const parts = text.split(' ');
+    const out = [];
+    parts.forEach((w, i) => {
+      out.push(html`<span key=${'w' + i} className="hw"><span style=${{ '--i': start + i }}>${w}</span></span>`);
+      if (i < parts.length - 1) out.push(' ');
+    });
+    return out;
+  }
+
+  /* ---------------- Hero case deck: the most urgent open cases, shuffled ---------------- */
+  function CaseCard({ t, now, front }) {
+    const dept = CP.DEPTS.find(d => d.code === t.dept);
+    const sla = CP.slaState(t, now);
+    const esc = CP.isEscalated(t, now);
+    return html`
+      <div className="city-case-top"><span className="city-case-live"><i></i> ${front ? 'Current case spotlight' : 'In the queue'}</span><${Icon} name="external" size=${15}/></div>
+      <div className="city-case-main">
+        <span className=${'city-case-icon' + (esc ? ' is-esc' : '')}><${Icon} name="alert" size=${24}/></span>
+        <div><span className="city-case-id">${t.id} · ${t.ward}</span><strong>${t.title}</strong></div>
+      </div>
+      <div className="city-case-progress">
+        <span><i></i> Priority <b>${t.priority}/10</b></span>
+        <span><${Icon} name="clock" size=${13}/> SLA <b>${sla.breached ? 'Overdue' : CP.fmtDuration(Math.max(0, sla.remainingMs)) + ' left'}</b></span>
+      </div>
+      <div className="city-case-bottom"><span><${Icon} name="route" size=${14}/> ${dept ? dept.full : t.dept}</span><${CP.SeverityPill} severity=${t.severity}/></div>`;
+  }
+
+  function CaseDeck({ cases, now, paused }) {
+    const [idx, setIdx] = useState(0);
+    const [prev, setPrev] = useState(null);
+    const [hold, setHold] = useState(false);
+    const n = cases.length;
+    const reduced = CP.prefersReducedMotion();
+    const stopped = paused || hold || n < 2;
+    const show = (next) => { setPrev(idx); setIdx(((next % n) + n) % n); };
+    /* The progress bar drives the rotation, so pausing it (hover, focus,
+       motion toggle) keeps the timer and the deck perfectly in sync. */
+    const onTimerEnd = () => { if (!reduced && !stopped) show(idx + 1); };
+    useEffect(() => { if (idx >= n) setIdx(0); }, [n]);
+    return html`
+      <div className="hero-deck entrance" style=${{ '--enter': '620ms' }}
+        onMouseEnter=${() => setHold(true)} onMouseLeave=${() => setHold(false)}
+        onFocusCapture=${() => setHold(true)} onBlurCapture=${e => { if (!e.currentTarget.contains(e.relatedTarget)) setHold(false); }}>
+        <div className="hero-deck__stack">
+          ${cases.map((t, i) => {
+            const pos = (i - idx + n) % n;
+            const front = pos === 0;
+            const cls = 'deck-card deck-pos-' + Math.min(pos, 2) + (front ? ' city-case is-front' : '') + (i === prev && !front ? ' is-leaving' : '');
+            return html`<a key=${t.id} className=${cls} href=${'#/track/' + t.id} tabIndex=${front ? 0 : -1} aria-hidden=${front ? undefined : 'true'}>
+              <${CaseCard} t=${t} now=${now} front=${front}/>
+            </a>`;
+          })}
+        </div>
+        ${n > 1 ? html`
+          <div className="hero-deck__nav">
+            <div className="hero-deck__dots" role="group" aria-label="Spotlight cases">
+              ${cases.map((t, i) => html`<button key=${t.id} type="button" className=${'hero-deck__dot' + (i === idx ? ' is-on' : '')} aria-label=${'Show case ' + t.id} aria-pressed=${i === idx} onClick=${() => i !== idx && show(i)}>
+                ${i === idx ? html`<i key=${'p' + idx} className=${stopped || reduced ? 'is-held' : ''} onAnimationEnd=${onTimerEnd}></i>` : null}
+              </button>`)}
+            </div>
+            <span className="hero-deck__count">${String(idx + 1).padStart(2, '0')} / ${String(n).padStart(2, '0')}</span>
+          </div>` : null}
+      </div>`;
+  }
+
   /* ---------------- Landing: city-led storytelling, live ledger and interactive AI ---------------- */
   function HomePage() {
     const app = React.useContext(CP.AppCtx);
     const { state, now } = app;
     const photoRef = useRef(null);
+    const heroRef = useRef(null);
     const [motionPaused, setMotionPaused] = useState(false);
     const active = state.tickets.filter(t => t.status !== 'resolved');
     const escalated = active.filter(t => CP.isEscalated(t, now));
     const resolved = state.tickets.length - active.length;
-    const spotlight = [...active].sort((a,b) => Number(CP.isEscalated(b, now)) - Number(CP.isEscalated(a, now)) || b.priority - a.priority)[0];
-    const spotlightDept = spotlight ? CP.DEPTS.find(d => d.code === spotlight.dept) : null;
+    const ranked = [...active].sort((a,b) => Number(CP.isEscalated(b, now)) - Number(CP.isEscalated(a, now)) || b.priority - a.priority);
+    const spotlight = ranked[0];
+    const deckCases = ranked.slice(0, 3);
+
+    /* Scroll-linked depth: the photo sinks, the copy lifts and fades as the hero leaves. */
+    useEffect(() => {
+      const hero = heroRef.current;
+      if (!hero || CP.prefersReducedMotion()) return;
+      let raf = 0;
+      const update = () => {
+        raf = 0;
+        const h = hero.offsetHeight || 1;
+        const p = Math.max(0, Math.min(1, (window.scrollY || 0) / h));
+        hero.style.setProperty('--hs', p.toFixed(4));
+      };
+      const onScroll = () => { if (!raf) raf = requestAnimationFrame(update); };
+      update();
+      window.addEventListener('scroll', onScroll, { passive: true });
+      return () => { window.removeEventListener('scroll', onScroll); if (raf) cancelAnimationFrame(raf); };
+    }, []);
+
     const editPhoto = e => {
       if (!photoRef.current || CP.prefersReducedMotion() || !matchMedia('(pointer: fine)').matches) return;
       const r = e.currentTarget.getBoundingClientRect();
       photoRef.current.style.setProperty('--px', (((e.clientX-r.left)/r.width-.5)*12).toFixed(2)+'px');
       photoRef.current.style.setProperty('--py', (((e.clientY-r.top)/r.height-.5)*8).toFixed(2)+'px');
+      e.currentTarget.style.setProperty('--mx', (e.clientX - r.left).toFixed(0) + 'px');
+      e.currentTarget.style.setProperty('--my', (e.clientY - r.top).toFixed(0) + 'px');
+      e.currentTarget.classList.add('is-glowing');
     };
     const resetPhoto = () => {
       if (photoRef.current) { photoRef.current.style.removeProperty('--px'); photoRef.current.style.removeProperty('--py'); }
+      if (heroRef.current) heroRef.current.classList.remove('is-glowing');
+    };
+    const scrollOn = () => {
+      const target = document.querySelector('.city-ledger');
+      if (target) window.scrollTo({ top: target.getBoundingClientRect().top + window.scrollY - 96, behavior: CP.prefersReducedMotion() ? 'auto' : 'smooth' });
     };
     const seeDemo = () => {
       const target = document.getElementById('live-demo');
@@ -494,16 +589,19 @@
 
     return html`
       <div className="home-refined">
-        <section className=${'cinema-hero cinema-hero--motion'+(motionPaused?' is-motion-paused':'')} aria-labelledby="hero-title" onPointerMove=${motionPaused?undefined:editPhoto} onPointerLeave=${resetPhoto}>
+        <section ref=${heroRef} className=${'cinema-hero cinema-hero--motion cinema-hero--fx'+(motionPaused?' is-motion-paused':'')} aria-labelledby="hero-title" onPointerMove=${motionPaused?undefined:editPhoto} onPointerLeave=${resetPhoto}>
           <div className="cinema-photo" ref=${photoRef} aria-hidden="true"></div>
           <div className="cinema-overlay" aria-hidden="true"></div>
           <${CP.HeroMotion} paused=${motionPaused}/>
+          <div className="cinema-glow" aria-hidden="true"></div>
           <div className="container cinema-inner">
             <div className="cinema-copy">
               <div className="city-kicker entrance" style=${{'--enter':'60ms'}}><span className="city-kicker-dot"></span> CIVICPULSE AI <span className="kicker-line"></span> AHMEDABAD</div>
-              <h1 id="hero-title" className="cinema-title" aria-label="A city that listens. A system that acts.">
-                <span className="headline-line"><span>A city that listens.</span></span>
-                <span className="headline-line headline-line--accent"><em>A system that acts.</em></span>
+              <h1 id="hero-title" className="cinema-title cinema-title--words" aria-label="A city that listens. A system that acts.">
+                <span className="hl" aria-hidden="true"><${Words} text="A city that listens." start=${0}/></span>
+                <span className="hl hl--accent" aria-hidden="true"><em><${Words} text="A system that acts." start=${4}/></em>
+                  <svg className="hl-stroke" viewBox="0 0 400 24" preserveAspectRatio="none" aria-hidden="true"><path d="M4 16 C 70 6, 150 5, 230 10 S 350 19, 396 8" pathLength="100"/></svg>
+                </span>
               </h1>
               <p className="cinema-intro entrance" style=${{'--enter':'310ms'}}>Report a civic issue in your own words. AI routes it to the right department, tracks its deadline and keeps every step accountable.</p>
               <div className="cinema-actions entrance" style=${{'--enter':'420ms'}}>
@@ -520,21 +618,14 @@
                   ${motionPaused?html`<svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M5 3l8 5-8 5z"/></svg>`:html`<svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><rect x="4" y="3" width="2.5" height="10" rx="1"/><rect x="9.5" y="3" width="2.5" height="10" rx="1"/></svg>`}
                 </button>
               </div>
-              ${spotlight ? html`
-                <a className="city-case entrance" style=${{'--enter':'560ms'}} href=${'#/track/'+spotlight.id}>
-                  <div className="city-case-top"><span className="city-case-live"><i></i> Current case spotlight</span><${Icon} name="external" size=${15}/></div>
-                  <div className="city-case-main">
-                    <span className="city-case-icon"><${Icon} name="alert" size=${24}/></span>
-                    <div><span className="city-case-id">${spotlight.id} · ${spotlight.ward}</span><strong>${spotlight.title}</strong></div>
-                  </div>
-                  <div className="city-case-progress">
-                    <span><i></i> Priority <b>${spotlight.priority}/10</b></span>
-                    <span><${Icon} name="clock" size=${13}/> SLA <b>${CP.slaState(spotlight,now).breached?'Overdue':CP.fmtDuration(Math.max(0,CP.slaState(spotlight,now).remainingMs))+' left'}</b></span>
-                  </div>
-                  <div className="city-case-bottom"><span><${Icon} name="route" size=${14}/> ${spotlightDept?spotlightDept.full:spotlight.dept}</span><${CP.SeverityPill} severity=${spotlight.severity}/></div>
-                </a>` : html`<a className="city-case entrance" href="#/report"><div className="city-case-top"><span className="city-case-live"><i></i> No open cases</span><${Icon} name="external" size=${15}/></div><strong>Start a new report</strong></a>`}
+              ${spotlight ? html`<${CaseDeck} cases=${deckCases} now=${now} paused=${motionPaused}/>`
+                : html`<a className="city-case entrance" href="#/report"><div className="city-case-top"><span className="city-case-live"><i></i> No open cases</span><${Icon} name="external" size=${15}/></div><strong>Start a new report</strong></a>`}
             </div>
           </div>
+          <button type="button" className="hero-scroll-cue entrance" style=${{'--enter':'900ms'}} onClick=${scrollOn} aria-label="Scroll to the live ledger">
+            <span className="hero-scroll-cue__mouse" aria-hidden="true"><i></i></span>
+            <span>Scroll to explore</span>
+          </button>
           <div className="hero-bottomline" aria-hidden="true"></div>
         </section>
 

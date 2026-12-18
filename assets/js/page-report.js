@@ -280,7 +280,7 @@
         escalated: false, escalatedAt: null, escalatedBySim: false, upvotes: 0, upvoted: false,
         createdAt: createdIso, updatedAt: nowIso, resolvedAt: null,
         ai: {
-          engine: r.engine, model: r.model || (r.engine === 'gemini' ? (settings.model || 'gemini-2.0-flash') : 'Smart Demo AI · rules v2'),
+          engine: r.engine, model: r.model || (r.engine === 'gemini' ? (settings.model || CP.DEFAULT_GEMINI_MODEL) : 'Smart Demo AI · rules v2'),
           summary: r.summary, reasoning: r.reasoning, findings: r.findings, tags: r.tags, confidence: r.confidence,
           fallback: !!pend.fallback, fallbackReason: pend.fallbackReason || null
         },

@@ -6,7 +6,7 @@
   const listeners = new Set();
   const H = CP.HOUR;
 
-  const DEFAULT_SETTINGS = { engine: 'demo', apiKey: '', model: 'gemini-2.0-flash', fallback: true, runtime: { lastError: null } };
+  const DEFAULT_SETTINGS = { engine: 'demo', apiKey: '', model: CP.DEFAULT_GEMINI_MODEL || 'gemini-flash-latest', fallback: true, runtime: { lastError: null } };
 
   function freshState() {
     const now = Date.now();
@@ -27,7 +27,16 @@
       const raw = localStorage.getItem(SETTINGS_KEY);
       if (raw) {
         const s = JSON.parse(raw);
-        if (s && typeof s === 'object') return Object.assign({}, DEFAULT_SETTINGS, s, { runtime: s.runtime || { lastError: null } });
+        if (s && typeof s === 'object') {
+          const merged = Object.assign({}, DEFAULT_SETTINGS, s, { runtime: s.runtime || { lastError: null } });
+          /* Saved settings pointing at a model Google has retired move to the
+             rolling alias, and the stale failure that model caused is cleared. */
+          if (!merged.model || (CP.RETIRED_GEMINI_MODELS || []).indexOf(merged.model) >= 0) {
+            merged.model = DEFAULT_SETTINGS.model;
+            merged.runtime = { lastError: null };
+          }
+          return merged;
+        }
       }
     } catch (e) { /* ignore */ }
     return JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
