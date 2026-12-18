@@ -22,7 +22,18 @@
     } catch (e) { /* corrupted or unavailable storage → reseed */ }
     return freshState();
   }
+  /* Adopt the site's configured Gemini key once per key version, so a new key
+     in config.js reaches browsers that saved an older one. A key typed into AI
+     Settings afterwards keeps the same version and is left alone. */
+  function adoptConfiguredKey(s) {
+    const cfg = CP.CONFIG || {};
+    if (!cfg.geminiKey || s.keyVersion === cfg.geminiKeyVersion) return s;
+    return Object.assign({}, s, { apiKey: cfg.geminiKey, engine: 'gemini', keyVersion: cfg.geminiKeyVersion, runtime: { lastError: null } });
+  }
   function loadSettings() {
+    return adoptConfiguredKey(loadSavedSettings());
+  }
+  function loadSavedSettings() {
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
       if (raw) {
@@ -44,6 +55,7 @@
 
   let state = loadState();
   let settings = loadSettings();
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) { /* ignore */ }
   let storageWarned = false;
 
   function persistState() {
