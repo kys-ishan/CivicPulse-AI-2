@@ -50,26 +50,97 @@
               <circle r="3" fill=${i===2?'#ffce9c':'#c5efdc'}/>
             </g>`)}
         </svg>
-        <svg className="city-radar" viewBox="0 0 400 400" fill="none">
-          <circle cx="200" cy="200" r="186" stroke="#d6e9cf" strokeOpacity=".27" strokeDasharray="2 7"/>
-          <circle cx="200" cy="200" r="155" stroke="#c4dfce" strokeOpacity=".25"/>
-          <circle cx="200" cy="200" r="116" stroke="#c4dfce" strokeOpacity=".19" strokeDasharray="5 6"/>
-          <circle cx="200" cy="200" r="71" stroke="#f0c59a" strokeOpacity=".27"/>
-          <path d="M200 14V386M14 200H386" stroke="#c6e8d7" strokeOpacity=".13"/>
-          <g className="city-orbit">
-            <path d="M200 45 A155 155 0 0 1 348 154" stroke="#f6c699" strokeWidth="1.6" strokeLinecap="round" strokeOpacity=".85"/>
-            <circle cx="200" cy="45" r="3.4" fill="#ffd6ac"/>
-            <circle cx="200" cy="355" r="2.8" fill="#b3e1cd"/>
-          </g>
-          <g className="city-orbit city-orbit--reverse">
-            <path d="M200 84 A116 116 0 0 0 89 165" stroke="#a8e3d0" strokeWidth="1.7" strokeLinecap="round" strokeOpacity=".66"/>
-            <circle cx="89" cy="165" r="2.5" fill="#b7e4d1"/>
-          </g>
-          <path d="M200 186V214M186 200H214" stroke="#f8d3ae" strokeOpacity=".7"/>
-          <circle cx="200" cy="200" r="6" stroke="#fbd4ae" strokeOpacity=".7"/>
-        </svg>
+        <div className="city-kites">
+          ${KITES.map(k => html`<${Kite} key=${k.id} k=${k}/>`)}
+        </div>
+        <${RiverMotes} paused=${paused || !visible}/>
       </div>`;
   };
+
+  /* Uttarayan patang kites drifting over the riverfront sky. Each kite sways
+     from its bridle point; the string trails off-frame toward the river. */
+  const KITES = [
+    {id:'k1', x:'57%', y:'13%', s:1,    a:'#e9784c', b:'#f6b07a', d:'9s',  delay:'-1s',  z:3},
+    {id:'k2', x:'91%', y:'27%', s:.5,   a:'#f5c45e', b:'#ea8b4c', d:'11s', delay:'-4s',  z:2},
+    {id:'k3', x:'47%', y:'31%', s:.44,  a:'#7cc8b0', b:'#2f8a77', d:'8s',  delay:'-6s',  z:1},
+    {id:'k4', x:'69%', y:'5%',  s:.38,  a:'#f3e3c8', b:'#d98262', d:'10s', delay:'-2.5s',z:1}
+  ];
+  function Kite({k}) {
+    return html`
+      <div className=${'city-kite city-kite--'+k.id} style=${{left:k.x, top:k.y, '--ks':k.s, '--kd':k.d, '--kdelay':k.delay, zIndex:k.z}}>
+        <svg className="city-kite__svg" viewBox="-30 -42 60 104" width="60" height="104" overflow="visible">
+          <path className="city-kite__string" d="M0 6 C -18 70 -70 150 -190 260 S -330 420 -420 520" fill="none" stroke="#fdf0dc" strokeOpacity=".32" strokeWidth=".9"/>
+          <g className="city-kite__body">
+            <path d="M0 -36 L26 2 L0 42 L-26 2 Z" fill=${k.a}/>
+            <path d="M0 -36 L-26 2 L0 42 Z" fill=${k.b} opacity=".92"/>
+            <path d="M0 -36 V42" stroke="#3b1d12" strokeOpacity=".35" strokeWidth="1"/>
+            <path d="M-26 2 Q0 -20 26 2" fill="none" stroke="#3b1d12" strokeOpacity=".32" strokeWidth="1"/>
+            <circle cx="0" cy="2" r="5.5" fill="#fff6e8" opacity=".85"/>
+            <path className="city-kite__tail" d="M0 42 L-8 56 L8 56 Z" fill=${k.b}/>
+          </g>
+        </svg>
+      </div>`;
+  }
+
+  /* Warm light motes rising from the river like reflections of street lamps. */
+  function RiverMotes({paused}) {
+    const canvasRef = useRef(null);
+    const pausedRef = useRef(paused);
+    pausedRef.current = paused;
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas || CP.prefersReducedMotion()) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      let w = 0, h = 0, raf = 0, last = performance.now();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const resize = () => {
+        const r = canvas.getBoundingClientRect();
+        w = r.width; h = r.height;
+        canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      };
+      resize();
+      const palette = ['255,206,150', '255,180,120', '190,240,218', '255,232,196'];
+      const spawn = (initial) => ({
+        x: w * (0.35 + Math.random() * 0.65),
+        y: initial ? h * (0.35 + Math.random() * 0.65) : h + 10,
+        r: 0.6 + Math.random() * 1.9,
+        vy: 6 + Math.random() * 16,
+        drift: Math.random() * Math.PI * 2,
+        tw: Math.random() * Math.PI * 2,
+        c: palette[(Math.random() * palette.length) | 0]
+      });
+      const count = w < 700 ? 22 : 46;
+      const motes = Array.from({length: count}, () => spawn(true));
+      const frame = (t) => {
+        raf = requestAnimationFrame(frame);
+        const dt = Math.min(0.05, (t - last) / 1000); last = t;
+        if (pausedRef.current) return;
+        ctx.clearRect(0, 0, w, h);
+        ctx.globalCompositeOperation = 'lighter';
+        for (const m of motes) {
+          m.y -= m.vy * dt;
+          m.drift += dt * 0.6;
+          m.tw += dt * 2.2;
+          const x = m.x + Math.sin(m.drift) * 10;
+          const life = Math.max(0, Math.min(1, (m.y / h - 0.18) * 2.2));
+          const alpha = life * (0.35 + 0.35 * Math.sin(m.tw));
+          if (m.y < h * 0.12) Object.assign(m, spawn(false));
+          if (alpha <= 0.01) continue;
+          const g = ctx.createRadialGradient(x, m.y, 0, x, m.y, m.r * 4);
+          g.addColorStop(0, 'rgba(' + m.c + ',' + alpha.toFixed(3) + ')');
+          g.addColorStop(1, 'rgba(' + m.c + ',0)');
+          ctx.fillStyle = g;
+          ctx.beginPath(); ctx.arc(x, m.y, m.r * 4, 0, Math.PI * 2); ctx.fill();
+        }
+      };
+      raf = requestAnimationFrame(frame);
+      window.addEventListener('resize', resize);
+      return () => { cancelAnimationFrame(raf); window.removeEventListener('resize', resize); };
+    }, []);
+    return html`<canvas ref=${canvasRef} className="city-motes"></canvas>`;
+  }
 
   // The point layout is deliberately schematic rather than ward boundaries
   // or a navigational map. Its positions approximately follow the city layout.

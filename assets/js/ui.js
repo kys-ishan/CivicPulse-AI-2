@@ -174,8 +174,9 @@
   }
 
   function SectionHead(props) {
+    const [ref, vis] = CP.useReveal(0.2);
     return html`
-      <div className=${'section-head' + (props.center ? ' section-head--center' : '')}>
+      <div ref=${ref} className=${'section-head sh-reveal' + (vis ? ' is-visible' : '') + (props.center ? ' section-head--center' : '')}>
         <div>
           <div className=${'eyebrow' + (props.spruce ? ' eyebrow--spruce' : '')}>${props.eyebrow}</div>
           <div className="h2 section-head__title">${props.title}</div>
@@ -342,12 +343,41 @@
     const { settings, onClose } = props;
     const [engine, setEngine] = useState(settings.engine);
     const [apiKey, setApiKey] = useState(settings.apiKey || '');
-    const [model, setModel] = useState(settings.model || 'gemini-2.0-flash');
+    const [model, setModel] = useState(() => {
+      const m = settings.model;
+      return !m || (CP.RETIRED_GEMINI_MODELS || []).indexOf(m) >= 0 ? CP.DEFAULT_GEMINI_MODEL : m;
+    });
     const [fallback, setFallback] = useState(settings.fallback !== false);
     const [showKey, setShowKey] = useState(false);
     const [testing, setTesting] = useState(false);
     const [testResult, setTestResult] = useState(null);
+    const [models, setModels] = useState(CP.GEMINI_MODELS);
+    const [modelsNote, setModelsNote] = useState(null);
     const closeRef = useRef(null);
+
+    /* Fill the model list with what this key can really use, so the dropdown
+       never offers a model Google has retired. */
+    useEffect(() => {
+      const key = apiKey.trim();
+      if (key.length < 20) { setModels(CP.GEMINI_MODELS); setModelsNote(null); return; }
+      let alive = true;
+      setModelsNote({ kind: 'busy', text: 'Loading models for this key…' });
+      const id = setTimeout(async () => {
+        try {
+          const list = await CP.listGeminiModels(key);
+          if (!alive) return;
+          if (!list.length) { setModelsNote({ kind: 'warn', text: 'No text models are available for this key.' }); return; }
+          const sorted = CP.sortGeminiModels(list);
+          setModels(sorted);
+          setModel(cur => (sorted.indexOf(cur) >= 0 ? cur : CP.pickBestGeminiModel(sorted)));
+          setModelsNote({ kind: 'ok', text: sorted.length + ' models available for this key' });
+        } catch (err) {
+          if (alive) setModelsNote({ kind: 'warn', text: 'Could not load models: ' + String((err && err.message) || err).slice(0, 90) });
+        }
+      }, 500);
+      return () => { alive = false; clearTimeout(id); };
+    }, [apiKey]);
+    const modelOptions = models.indexOf(model) >= 0 ? models : [model].concat(models);
 
     useEffect(() => {
       const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -359,6 +389,10 @@
     const runTest = async () => {
       setTesting(true); setTestResult(null);
       const r = await CP.testGemini(apiKey, model);
+      if (r.ok && r.model && r.model !== model) {
+        setModels(ms => (ms.indexOf(r.model) >= 0 ? ms : [r.model].concat(ms)));
+        setModel(r.model);
+      }
       setTesting(false); setTestResult(r);
     };
 
@@ -413,9 +447,10 @@
             <div style=${{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', alignItems: 'start' }}>
               <div className="field">
                 <label className="label" htmlFor="gemini-model">Gemini model</label>
-                <select id="gemini-model" className="select" value=${model} onChange=${(e) => setModel(e.target.value)}>
-                  ${CP.GEMINI_MODELS.map(m => html`<option key=${m} value=${m}>${m}</option>`)}
+                <select id="gemini-model" className="select" value=${model} onChange=${(e) => { setModel(e.target.value); setTestResult(null); }}>
+                  ${modelOptions.map(m => html`<option key=${m} value=${m}>${m}${m === CP.DEFAULT_GEMINI_MODEL ? ' (recommended)' : ''}</option>`)}
                 </select>
+                ${modelsNote ? html`<span className="field__hint" style=${{ display: 'block', marginTop: '6px', fontSize: '11.5px', color: modelsNote.kind === 'warn' ? 'var(--crit-text)' : 'var(--muted)' }}>${modelsNote.text}</span>` : null}
               </div>
               <div className="field">
                 <span className="label">Connection test</span>

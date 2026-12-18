@@ -62,9 +62,31 @@
       return () => clearInterval(id);
     }, []);
 
-    /* hash listener */
+    /* hash listener — page changes cross-fade with the View Transitions API
+       where available; query-only changes (filters) update in place. */
+    const routeRef = React.useRef(route);
+    routeRef.current = route;
     useEffect(() => {
-      const onHash = () => setRoute(parseHash());
+      const onHash = () => {
+        const next = parseHash();
+        const cur = routeRef.current;
+        const pageChange = next.base !== cur.base || next.id !== cur.id;
+        const canAnimate = pageChange && typeof document.startViewTransition === 'function'
+          && !CP.prefersReducedMotion() && document.visibilityState === 'visible';
+        if (!canAnimate) { setRoute(next); return; }
+        const root = document.documentElement;
+        root.classList.add('is-view-transition');
+        try {
+          const vt = document.startViewTransition(() => {
+            ReactDOM.flushSync(() => setRoute(next));
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          });
+          vt.finished.finally(() => root.classList.remove('is-view-transition'));
+        } catch (err) {
+          root.classList.remove('is-view-transition');
+          setRoute(next);
+        }
+      };
       window.addEventListener('hashchange', onHash);
       return () => window.removeEventListener('hashchange', onHash);
     }, []);
@@ -108,6 +130,7 @@
 
     return html`
       <${CP.AppCtx.Provider} value=${ctx}>
+        <div className="route-sweep" key=${'sweep|' + route.base + '|' + (route.id || '')} aria-hidden="true"></div>
         <a href="#main" className="skip-link" onClick=${(e) => { e.preventDefault(); const m = document.getElementById('main'); if (m) { m.focus(); m.scrollIntoView(); } }}>Skip to main content</a>
         <${CP.Masthead} state=${state} settings=${settings} route=${route} onOpenSettings=${openSettings} />
         ${route.base !== '/' ? html`<${CP.RouteBar} route=${route} state=${state} />` : null}
