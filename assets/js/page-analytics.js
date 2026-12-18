@@ -69,16 +69,19 @@
   }
 
   /* ---------------- panel shell ---------------- */
+  /* Charts draw themselves when they scroll into view: the chart body is
+     remounted at that moment so Recharts plays its entrance animation. */
   function Panel(props) {
+    const [ref, seen] = CP.useReveal(0.2);
     return html`
-      <section className=${'panel chart-panel' + (props.wide ? ' chart-panel--wide' : '')} aria-label=${props.title}>
+      <section ref=${ref} className=${'panel chart-panel' + (props.wide ? ' chart-panel--wide' : '')} aria-label=${props.title}>
         <div className="chart-panel__meta">
           <span className="chart-panel__fig">${props.fig}</span>
           <span className="chart-panel__tag"><span className="live-dot" style=${{ width: '5px', height: '5px' }} aria-hidden="true"></span>${props.tag}</span>
         </div>
         <h2 className="chart-panel__title">${props.title}</h2>
         <p className="chart-panel__sub">${props.sub}</p>
-        ${props.children}
+        <div className="chart-panel__body" key=${seen ? 'seen' : 'wait'}>${props.children}</div>
       </section>`;
   }
 

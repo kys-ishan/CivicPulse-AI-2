@@ -292,7 +292,7 @@
       return (data.models || [])
         .filter(m => (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0)
         .map(m => String(m.name || '').replace(/^models\//, ''))
-        .filter(n => /^gemini-/.test(n) && !/(embedding|tts|image|audio|live|native|vision|robotics|computer-use|aqa)/i.test(n));
+        .filter(n => /^gemini-/.test(n) && !/(embedding|tts|image|audio|live|native|vision|robotics|computer-use|aqa|transcribe|banana|customtools)/i.test(n));
     } finally {
       clearTimeout(timer);
     }
@@ -301,8 +301,10 @@
   /* Rank models: Flash first (fast, cheap — right for triage), newest version,
      stable before preview/experimental. */
   function modelScore(name) {
-    const v = /^gemini-(\d+(?:\.\d+)?)/.exec(name);
-    const version = v ? parseFloat(v[1]) : (/latest/.test(name) ? 50 : 0);
+    /* Only the documented families rank by version: gemini-<n>-flash/pro and
+       the rolling *-latest aliases. Codenamed or special builds sink below. */
+    const v = /^gemini-(\d+(?:\.\d+)?)-(flash|pro)/.exec(name);
+    const version = v ? parseFloat(v[1]) : (/^gemini-(flash|pro|flash-lite)-latest$/.test(name) ? 50 : -10);
     let s = version * 100;
     if (/-flash(-|$)/.test(name) && !/lite/.test(name)) s += 40;
     else if (/flash-lite/.test(name)) s += 20;
@@ -387,29 +389,174 @@
         : 'Gemini returned an empty response');
       return text;
     } catch (err) {
-      if (err && err.name === 'AbortError') throw new Error('Gemini did not respond in time');
+      if (err && err.name === 'AbortError') { const t = new Error('Gemini did not respond in time'); t.timeout = true; throw t; }
       throw err;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  /* Call Gemini; if the chosen model has been retired, discover a working one
-     with the same key, retry once and remember it for next time. */
+  /* Temporary capacity problems on Google's side ("high demand", 503, 429). */
+  function isBusy(err) {
+    const m = String((err && err.message) || '');
+    return (err && (err.timeout || err.status === 503 || err.status === 429 || err.status === 500)) || /high demand|overloaded|try again later|unavailable|resource.?exhausted|rate limit/i.test(m);
+  }
+
+  /* Call Gemini and recover on its own:
+     • retired model → switch to the best model this key can use and remember it;
+     • busy / slow   → ask the next-best models at the same time and take the
+                       first good answer (not saved: overloads are temporary). */
   async function callGeminiResilient(key, model, prompt, timeoutMs) {
+    let firstErr;
     try {
-      return { text: await callGemini(key, model, prompt, timeoutMs), model };
+      return { text: await callGemini(key, model, prompt, Math.min(timeoutMs, 14000)), model };
     } catch (err) {
-      if (!isModelGone(err)) throw err;
-      let available = [];
-      try { available = await CP.listGeminiModels(key); } catch (e) { throw err; }
-      const next = CP.pickBestGeminiModel(available.filter(n => n !== model));
-      if (!next) throw err;
-      const text = await callGemini(key, next, prompt, timeoutMs);
-      if (CP.store && CP.store.getSettings().apiKey === key) CP.store.saveSettings({ model: next });
-      return { text, model: next, switchedFrom: model };
+      firstErr = err;
+      if (!isModelGone(err) && !isBusy(err)) throw err;
+    }
+    let available = [];
+    try { available = await CP.listGeminiModels(key); } catch (e) { throw firstErr; }
+    const others = available.filter(n => n !== model);
+    const preferred = CP.pickBestGeminiModel(others);
+    const order = [preferred].concat(CP.sortGeminiModels(others).filter(n => n !== preferred)).filter(Boolean).slice(0, 4);
+    if (!order.length) throw firstErr;
+    let result;
+    try {
+      result = await Promise.any(order.map(m => callGemini(key, m, prompt, timeoutMs).then(text => ({ text, model: m }))));
+    } catch (agg) {
+      /* Every fallback failed: report the most useful error (a key problem beats "busy"). */
+      const errs = (agg && agg.errors) || [];
+      throw errs.find(e => !isBusy(e) && !isModelGone(e)) || firstErr;
+    }
+    if (isModelGone(firstErr)) {
+      if (CP.store && CP.store.getSettings().apiKey === key) CP.store.saveSettings({ model: result.model });
+      return Object.assign(result, { switchedFrom: model, reason: 'retired' });
+    }
+    return Object.assign(result, { switchedFrom: model, reason: 'busy' });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Gemini chat: streamed plain-text replies                            */
+  /* ------------------------------------------------------------------ */
+  /* Chat needs a fast first word more than deep reasoning: start with Flash-Lite. */
+  CP.CHAT_GEMINI_MODEL = 'gemini-flash-lite-latest';
+
+  CP.geminiKey = function (settings) {
+    const s = settings || (CP.store && CP.store.getSettings()) || {};
+    return String(s.apiKey || (CP.CONFIG && CP.CONFIG.geminiKey) || '').trim();
+  };
+
+  /* Stream one model's answer. `ctrl` is owned by the caller so a race can
+     cancel the losers. Errors carry .status / .timeout / .gotDelta. */
+  async function streamOnce(key, model, body, onDelta, ctrl) {
+    let got = false, timedOut = false;
+    const firstTimer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 12000);
+    const totalTimer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 90000);
+    try {
+      const res = await fetch(API + 'models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(key), {
+        method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      });
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}));
+        const err = new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+        err.status = res.status;
+        throw err;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      const handle = (chunk) => {
+        const payload = chunk.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('');
+        if (!payload || payload === '[DONE]') return;
+        let data;
+        try { data = JSON.parse(payload); } catch (e) { return; }
+        if (data.error) { const err = new Error(data.error.message || 'Gemini stream error'); err.status = data.error.code; throw err; }
+        if (data.promptFeedback && data.promptFeedback.blockReason) throw new Error('Gemini declined this message (' + data.promptFeedback.blockReason + ')');
+        const cand = data.candidates && data.candidates[0];
+        const parts = (cand && cand.content && cand.content.parts) || [];
+        const text = parts.filter(p => !p.thought).map(p => p.text || '').join('');
+        if (text) {
+          if (!got) { got = true; clearTimeout(firstTimer); }
+          onDelta(text);
+        }
+      };
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const events = buf.split(/\r?\n\r?\n/);
+        buf = events.pop();
+        events.forEach(handle);
+      }
+      if (buf.trim()) handle(buf);
+      if (!got) { const err = new Error('Gemini returned an empty response'); err.empty = true; throw err; }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        const e = new Error(timedOut ? 'Gemini did not respond in time' : 'Stopped');
+        e.timeout = timedOut; e.aborted = !timedOut; e.gotDelta = got;
+        throw e;
+      }
+      if (err) err.gotDelta = got;
+      throw err;
+    } finally {
+      clearTimeout(firstTimer); clearTimeout(totalTimer);
     }
   }
+
+  /* Start several models at once; the first to produce text wins, the rest
+     are cancelled. Resolves with the winning model id. */
+  function raceStreams(key, models, body, onDelta, signal) {
+    return new Promise((resolve, reject) => {
+      let winner = -1, pending = models.length;
+      const errors = [];
+      const ctrls = models.map(() => new AbortController());
+      const stopAll = () => ctrls.forEach(c => c.abort());
+      if (signal) { if (signal.aborted) stopAll(); else signal.addEventListener('abort', stopAll); }
+      const settleLoss = () => {
+        if (--pending === 0 && winner < 0) reject(errors.find(e => !isBusy(e) && !isModelGone(e) && !e.empty && !e.aborted) || errors[0] || new Error('No model answered'));
+      };
+      models.forEach((m, i) => {
+        streamOnce(key, m, body, (d) => {
+          if (winner < 0) { winner = i; ctrls.forEach((c, j) => { if (j !== i) c.abort(); }); }
+          if (winner === i) onDelta(d);
+        }, ctrls[i]).then(
+          () => { if (winner === i) resolve(m); else settleLoss(); },
+          (e) => { if (winner === i) reject(e); else { errors.push(e); settleLoss(); } }
+        );
+      });
+    });
+  }
+
+  /* A fallback model that just answered is reused for a few minutes, so an
+     overloaded default does not slow down every message. */
+  let chatSticky = { model: null, at: 0 };
+
+  CP.geminiChatStream = async function (opts) {
+    const { key, system, history, onDelta, signal } = opts;
+    const model = opts.model || CP.DEFAULT_GEMINI_MODEL;
+    const body = {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: history.map(m => ({ role: m.role === 'user' ? 'user' : 'model', parts: [{ text: m.text }] })),
+      generationConfig: { temperature: 0.55, topP: 0.95, maxOutputTokens: 4096 }
+    };
+    const primary = chatSticky.model && Date.now() - chatSticky.at < 5 * 60000 ? chatSticky.model : model;
+    try {
+      await raceStreams(key, [primary], body, onDelta, signal);
+      return { model: primary };
+    } catch (err) {
+      if ((signal && signal.aborted) || err.gotDelta) throw err;
+      if (!isModelGone(err) && !isBusy(err) && !err.empty) throw err;
+      let available = [];
+      try { available = await CP.listGeminiModels(key); } catch (e) { throw err; }
+      const others = available.filter(n => n !== primary);
+      const preferred = CP.pickBestGeminiModel(others);
+      const order = [preferred].concat(CP.sortGeminiModels(others).filter(n => n !== preferred)).filter(Boolean).slice(0, 3);
+      if (!order.length) throw err;
+      const won = await raceStreams(key, order, body, onDelta, signal);
+      chatSticky = { model: won, at: Date.now() };
+      return { model: won, switchedFrom: primary };
+    }
+  };
 
   function normalizeGemini(raw, input, model) {
     const base = CP.demoTriage(input);
@@ -467,7 +614,10 @@
     if (!key || !key.trim()) return { ok: false, message: 'Enter a Gemini API key first.' };
     try {
       const out = await callGeminiResilient(key.trim(), model || CP.DEFAULT_GEMINI_MODEL, 'Reply with only this JSON: {"ok": true, "service": "civicpulse"}', 25000);
-      const note = out.switchedFrom ? ' (' + out.switchedFrom + ' is retired, so it was switched automatically)' : '';
+      if (out.reason === 'busy') {
+        return { ok: true, model: model || CP.DEFAULT_GEMINI_MODEL, message: 'Connected · ' + out.switchedFrom + ' is busy right now, so ' + out.model + ' answered instead. Live triage switches the same way automatically.' };
+      }
+      const note = out.reason === 'retired' ? ' (' + out.switchedFrom + ' is retired, so it was switched automatically)' : '';
       return { ok: true, model: out.model, message: 'Connected · ' + out.model + ' responded' + note + '.' };
     } catch (err) {
       return { ok: false, message: String((err && err.message) || err || 'Connection failed').slice(0, 200) };
